@@ -3,6 +3,20 @@
 A path is a slash-separated sequence of labels. Deriving a path walks the
 labels from left to right, replacing the working key with the child key for
 each label, so every level is bound to its parent key and to its own label.
+
+Security properties enforced here:
+
+* Each derivation step is domain separated (``keytree/v1/child``) and binds
+  both the parent key (HMAC key) and the exact, length-framed label, so two
+  different labels under one parent never collide and concatenations of
+  labels cannot be confused with segment boundaries.
+* Different parent keys feed different HMAC keys, so the same label under two
+  parents yields independent child keys.
+* Derivation is a pure function of (parent key, label), so identical inputs
+  always reproduce identical outputs.
+* Paths reject empty segments and ``.`` / ``..`` segments, so a label cannot
+  traverse or skip levels, and depth is bounded by policy.
+* Every batch request is derived independently from its own root key/path.
 """
 
 from __future__ import annotations
@@ -24,8 +38,9 @@ DEFAULT_POLICY = {
     "max_path_len": DEFAULT_MAX_PATH_LEN,
 }
 
+# Domain separator for a single child-key derivation. The trailing NUL marks
+# the end of the domain so that label bytes can never be confused with it.
 _CHILD_DOMAIN = b"keytree/v1/child\x00"
-_PATH_DOMAIN = b"keytree/v1/path\x00"
 
 
 def _as_bytes(value, field):
@@ -47,73 +62,118 @@ def _policy_value(policy, name, default):
 
 
 def _normalize_label(label):
-    """Return the canonical form of one path label."""
+    """Return the canonical (lowercase) form of one path label."""
     if not isinstance(label, str):
         raise TypeError("label must be a string")
     if not label:
         raise ValueError("label must not be empty")
-    return label
+    return label.lower()
 
 
 def validate_path(path):
-    """Return the structural problems found in a path."""
+    """Return the structural problems found in a path.
+
+    A valid path is a non-empty string of slash-separated, non-empty labels
+    with no ``.`` or ``..`` segments and no more than ``max_path_len`` chars.
+    """
     if not isinstance(path, str):
         return ["path must be a string"]
 
     issues = []
-    for segment in path.split("/"):
-        if segment in (".", ".."):
-            issues.append("reserved segment")
     if len(path) > DEFAULT_MAX_PATH_LEN:
         issues.append("path too long")
+    if not path:
+        issues.append("path must not be empty")
+        return issues
+
+    for segment in path.split("/"):
+        if segment == "":
+            issues.append("path must not contain empty segments")
+        elif segment in (".", ".."):
+            issues.append("reserved segment")
     return issues
 
 
 def parse_path(path):
-    """Split a path into labels, rejecting malformed paths."""
-    if not isinstance(path, str):
-        raise ValueError("path must be a string")
-    return [segment for segment in path.split("/") if segment]
+    """Split a path into normalized labels, rejecting malformed paths."""
+    issues = validate_path(path)
+    if issues:
+        raise ValueError(issues[0])
+    return [_normalize_label(segment) for segment in path.split("/")]
 
 
 def check_label(label, policy):
-    """Return True when a label satisfies the policy limits."""
-    if not isinstance(label, str):
+    """Return True when a label satisfies the alphabet and length policy."""
+    if not isinstance(label, str) or not label:
         return False
+
     limit = _policy_value(policy, "max_label_len", DEFAULT_MAX_LABEL_LEN)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         return False
-    return 0 < len(label) <= limit
+
+    normalized = label.lower()
+    if len(normalized) > limit:
+        return False
+
+    alphabet = _policy_value(policy, "alphabet", DEFAULT_ALPHABET)
+    if not isinstance(alphabet, str) or not alphabet:
+        return False
+    allowed = set(alphabet)
+    return all(char in allowed for char in normalized)
 
 
 def derive_child(parent_key, label):
-    """Derive the child key for one label under a parent key."""
+    """Derive the child key for one label under a parent key.
+
+    The parent key is the HMAC key and the message is the child domain
+    separator followed by the length-framed, lowercased label. Length framing
+    guarantees that distinct label sequences serialize distinctly.
+    """
     key = _as_bytes(parent_key, "parent_key")
-    _normalize_label(label)
-    message = _CHILD_DOMAIN + b"child"
-    return hmac.new(key, message, hashlib.sha256).digest()[:16]
+    if not key:
+        raise ValueError("parent_key must not be empty")
+    normalized = _normalize_label(label)
+    label_bytes = normalized.encode("utf-8")
+    message = (
+        _CHILD_DOMAIN
+        + len(label_bytes).to_bytes(2, "big")
+        + label_bytes
+    )
+    return hmac.new(key, message, hashlib.sha256).digest()
 
 
 def check_depth(path, policy):
     """Return True when a path is at or below the policy depth limit."""
-    parse_path(path)
-    return True
+    try:
+        labels = parse_path(path)
+    except (ValueError, TypeError):
+        return False
+
+    limit = _policy_value(policy, "max_depth", DEFAULT_MAX_DEPTH)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        return False
+    return len(labels) <= limit
 
 
 def derive_path(root_key, path, policy):
-    """Derive the key for a full path below a root key."""
+    """Derive the key for a full path below a root key.
+
+    Each label is derived as a child of the key produced by the previous
+    label, so every segment is individually domain separated and bound to its
+    parent key; no level can be skipped or confused with another.
+    """
     key = _as_bytes(root_key, "root_key")
+    if not key:
+        raise ValueError("root_key must not be empty")
     labels = parse_path(path)
+
     if not check_depth(path, policy):
         raise ValueError("path is deeper than the policy allows")
     for label in labels:
         if not check_label(label, policy):
             raise ValueError("label is outside the policy")
-
-    material = _PATH_DOMAIN + key
-    for label in labels:
-        material += _normalize_label(label).encode("utf-8")
-    return hashlib.sha256(material).digest()[:16]
+        key = derive_child(key, label)
+    return key
 
 
 def check_isolation(a, b):
@@ -137,12 +197,15 @@ def _request_root(request, policy):
 
 
 def derive_batch(requests, policy):
-    """Derive every request in a batch and return id to key mapping."""
+    """Derive every request in a batch and return an id to key mapping.
+
+    Each request is derived independently from its own root key and path; no
+    state is shared between requests.
+    """
     if not isinstance(requests, (list, tuple)):
         raise TypeError("requests must be a sequence")
 
     results = {}
-    shared_key = None
     for request in requests:
         if not isinstance(request, Mapping):
             raise TypeError("each request must be a mapping")
@@ -153,9 +216,6 @@ def derive_batch(requests, policy):
             raise ValueError("request ids must be unique")
 
         root = _request_root(request, policy)
-        path = request["path"]
-        if shared_key is None:
-            shared_key = derive_path(root, path, policy)
-        results[request_id] = shared_key
+        results[request_id] = derive_path(root, request["path"], policy)
 
     return results
